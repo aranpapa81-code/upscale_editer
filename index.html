@@ -574,37 +574,69 @@
     ctx.drawImage(curCanvas, 0, 0, curW, curH, 0, 0, dw, dh);
   }
 
-  // 언샵 마스크 방식 샤픈 필터 (이미지 크기 제한 없음, 행 오프셋을 미리 계산해 속도 최적화)
+  // 가로/세로 분리형 박스 블러 (반경이 커져도 O(w*h)로 처리되어 큰 이미지에서도 빠름)
+  function boxBlurRGB(src, w, h, r){
+    const win = 2 * r + 1;
+    const tmp = new Float32Array(w * h * 3);
+    const out = new Float32Array(w * h * 3);
+
+    // 가로 방향
+    for(let y = 0; y < h; y++){
+      const rowBase = y * w;
+      for(let c = 0; c < 3; c++){
+        let sum = 0;
+        for(let k = -r; k <= r; k++){
+          const xx = k < 0 ? 0 : (k >= w ? w - 1 : k);
+          sum += src[(rowBase + xx) * 4 + c];
+        }
+        tmp[(rowBase) * 3 + c] = sum / win;
+        for(let x = 1; x < w; x++){
+          const addX = (x + r) >= w ? w - 1 : x + r;
+          const remX = (x - r - 1) < 0 ? 0 : x - r - 1;
+          sum += src[(rowBase + addX) * 4 + c] - src[(rowBase + remX) * 4 + c];
+          tmp[(rowBase + x) * 3 + c] = sum / win;
+        }
+      }
+    }
+
+    // 세로 방향
+    for(let x = 0; x < w; x++){
+      for(let c = 0; c < 3; c++){
+        let sum = 0;
+        for(let k = -r; k <= r; k++){
+          const yy = k < 0 ? 0 : (k >= h ? h - 1 : k);
+          sum += tmp[(yy * w + x) * 3 + c];
+        }
+        out[x * 3 + c] = sum / win;
+        for(let y = 1; y < h; y++){
+          const addY = (y + r) >= h ? h - 1 : y + r;
+          const remY = (y - r - 1) < 0 ? 0 : y - r - 1;
+          sum += tmp[(addY * w + x) * 3 + c] - tmp[(remY * w + x) * 3 + c];
+          out[(y * w + x) * 3 + c] = sum / win;
+        }
+      }
+    }
+    return out;
+  }
+
+  // 언샵 마스크: 원본 - 블러 = 고주파(디테일) 성분을 강조해서 더함
+  // 큰 이미지일수록 업스케일 시 뭉개지는 폭도 넓어지므로, 블러 반경을 이미지 크기에 맞춰 함께 키운다
   function applySharpen(ctx, w, h, amount){
     const imgData = ctx.getImageData(0, 0, w, h);
     const src = imgData.data;
+
+    const radius = Math.max(1, Math.round(Math.max(w, h) / 1000));
+    const blurred = boxBlurRGB(src, w, h, radius);
+    const k = 4 * amount; // 기존 반경1 커널과 동일한 강도 체감이 되도록 맞춘 배율
+
     const out = new Uint8ClampedArray(src.length);
-
-    const centerWeight = 1 + 4 * amount;
-    const edgeWeight = -amount;
-    const w4 = w * 4;
-
-    for(let y = 0; y < h; y++){
-      const rowIdx  = y * w4;
-      const rowUp   = (y > 0 ? y - 1 : 0) * w4;
-      const rowDown = (y < h - 1 ? y + 1 : h - 1) * w4;
-
-      for(let x = 0; x < w; x++){
-        const xLeft = (x > 0 ? x - 1 : 0) * 4;
-        const xRight = (x < w - 1 ? x + 1 : w - 1) * 4;
-        const x4 = x * 4;
-        const idx = rowIdx + x4;
-
-        for(let c = 0; c < 3; c++){
-          const top    = src[rowUp + x4 + c];
-          const bottom = src[rowDown + x4 + c];
-          const left   = src[rowIdx + xLeft + c];
-          const right  = src[rowIdx + xRight + c];
-          const center = src[idx + c];
-          out[idx + c] = center * centerWeight + (top + bottom + left + right) * edgeWeight;
-        }
-        out[idx + 3] = src[idx + 3];
-      }
+    const n = w * h;
+    for(let i = 0; i < n; i++){
+      const si = i * 4, bi = i * 3;
+      out[si]     = src[si]     + k * (src[si]     - blurred[bi]);
+      out[si + 1] = src[si + 1] + k * (src[si + 1] - blurred[bi + 1]);
+      out[si + 2] = src[si + 2] + k * (src[si + 2] - blurred[bi + 2]);
+      out[si + 3] = src[si + 3];
     }
     imgData.data.set(out);
     ctx.putImageData(imgData, 0, 0);
